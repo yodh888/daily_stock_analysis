@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 上游 XSHG 日历截至 2026 年时，按上交所正式公告补齐 2027 年交易日，避免新年后定时任务误判。
+
 - [修复] Sequoia 联合任务保留计划交易日，校验选股行情日期，跨午夜时仅在有效的隔夜窗口继续分析；严格验收个股报告并支持独立模型诊断。
 - [修复] 兼容 AkShare 新旧新浪及东财指数接口；模型最终文本为空时记录安全诊断并有限重试。
 

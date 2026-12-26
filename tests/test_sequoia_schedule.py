@@ -67,3 +67,24 @@ def test_bridge_validates_target_data_and_signal_date(tmp_path, monkeypatch, lat
             bridge.main()
         save.assert_not_called()
         assert not (tmp_path / "picks.txt").exists()
+
+
+@pytest.mark.parametrize("now, expected_date, is_open", [
+    (datetime(2026, 12, 31, 12, tzinfo=timezone.utc), date(2026, 12, 31), True),
+    (datetime(2026, 12, 31, 18, tzinfo=timezone.utc), date(2026, 12, 31), True),
+    (datetime(2027, 1, 1, 12, tzinfo=timezone.utc), date(2027, 1, 1), False),
+    (datetime(2027, 1, 4, 12, tzinfo=timezone.utc), date(2027, 1, 4), True),
+    (datetime(2027, 2, 8, 12, tzinfo=timezone.utc), date(2027, 2, 8), False),
+    (datetime(2027, 2, 15, 12, tzinfo=timezone.utc), date(2027, 2, 15), True),
+])
+def test_year_boundary_and_official_2027_calendar(now, expected_date, is_open):
+    assert scheduled_date(now, CRON) == expected_date
+    assert check_session(expected_date, now) == is_open
+
+
+def test_cn_calendar_official_closures_and_unknown_future():
+    from src.core.trading_calendar import get_trading_dates, is_market_open
+    assert not is_market_open("cn", date(2027, 5, 5))
+    assert is_market_open("cn", date(2027, 5, 6))
+    assert not is_market_open("cn", date(2027, 5, 8))
+    assert len(get_trading_dates("cn", date(2027, 1, 1), date(2027, 12, 31))) == 243
