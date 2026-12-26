@@ -529,9 +529,9 @@ class AkshareFetcher(BaseFetcher):
         )
         try:
             df = _akshare_call_with_timeout(
-                ak.stock_zh_index_daily_em,
+                getattr(ak, "index_zh_daily_em", None) or ak.stock_zh_index_daily_em,
                 timeout=self._history_call_timeout,
-                call_name="ak.stock_zh_index_daily_em",
+                call_name="ak.index_zh_daily_em" if hasattr(ak, "index_zh_daily_em") else "ak.stock_zh_index_daily_em",
                 symbol=stock_code,
                 start_date=start_date.replace("-", ""),
                 end_date=end_date.replace("-", ""),
@@ -1040,9 +1040,9 @@ class AkshareFetcher(BaseFetcher):
             self._set_random_user_agent()
             self._enforce_rate_limit()
             df = _akshare_call_with_timeout(
-                ak.stock_zh_index_spot_em,
+                getattr(ak, "index_zh_spot_em", None) or ak.stock_zh_index_spot_em,
                 timeout=self._history_call_timeout,
-                call_name="ak.stock_zh_index_spot_em",
+                call_name="ak.index_zh_spot_em" if hasattr(ak, "index_zh_spot_em") else "ak.stock_zh_index_spot_em",
                 symbol=table_name,
             )
             if df is None or df.empty or not {"代码", "名称"}.issubset(df.columns):
@@ -1080,7 +1080,7 @@ class AkshareFetcher(BaseFetcher):
 
         数据源优先级（可配置）：
         1. em: 东方财富（akshare ak.stock_zh_a_spot_em）- 数据最全，含量比/PE/PB/市值等
-        2. sina: 新浪财经（akshare ak.stock_zh_a_spot）- 轻量级，基本行情
+        2. sina: 新浪财经（akshare ak.stock_zh_a_spot_sina）- 轻量级，基本行情
         3. tencent: 腾讯直连接口 - 单股票查询，负载小
 
         Args:
@@ -1956,7 +1956,11 @@ class AkshareFetcher(BaseFetcher):
             self._enforce_rate_limit()
 
             # 使用 akshare 获取指数行情（新浪财经接口）
-            df = ak.stock_zh_index_spot_sina()
+            # AkShare 1.20.44 renamed the API without preserving the old alias.
+            fetch = getattr(ak, "index_zh_spot_sina", None)
+            if fetch is None:
+                fetch = ak.stock_zh_index_spot_sina
+            df = fetch()
 
             results = []
             if df is not None and not df.empty:
@@ -2005,7 +2009,7 @@ class AkshareFetcher(BaseFetcher):
 
         数据源优先级：
         1. 东财接口 (ak.stock_zh_a_spot_em)
-        2. 新浪接口 (ak.stock_zh_a_spot)
+        2. 新浪接口 (ak.stock_zh_a_spot_sina 或旧版 ak.stock_zh_a_spot)
         """
         import akshare as ak
 
@@ -2041,58 +2045,66 @@ class AkshareFetcher(BaseFetcher):
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=request_timeout elapsed=%.2fs "
-                "error=%s fallback=ak.stock_zh_a_spot",
+                "error=%s fallback=sina",
                 elapsed,
                 e,
             )
         except Exception as e:
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot_em action=failed error=%s fallback=ak.stock_zh_a_spot",
+                "api=ak.stock_zh_a_spot_em action=failed error=%s fallback=sina",
                 e,
             )
 
         # 东财失败后，尝试新浪接口
+        call_name = "ak.stock_zh_a_spot_sina"
+        started_at = time.monotonic()
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
 
+            # AkShare 1.20.46 renamed the Sina fallback; support both versions.
+            fetch = getattr(ak, "stock_zh_a_spot_sina", None)
+            call_name = "ak.stock_zh_a_spot_sina"
+            if fetch is None:
+                fetch = ak.stock_zh_a_spot
+                call_name = "ak.stock_zh_a_spot"
             started_at = time.monotonic()
             logger.info(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot action=request_start"
+                "api=%s action=request_start", call_name
             )
             df = _akshare_call_with_timeout(
-                ak.stock_zh_a_spot,
+                fetch,
                 timeout=self._market_stats_call_timeout,
-                call_name="ak.stock_zh_a_spot",
+                call_name=call_name,
             )
             elapsed = time.monotonic() - started_at
             logger.info(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot action=request_complete elapsed=%.2fs",
-                elapsed,
+                "api=%s action=request_complete elapsed=%.2fs",
+                call_name, elapsed,
             )
             if df is not None and not df.empty:
                 return self._calc_market_stats(df)
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot action=parse status=empty"
+                "api=%s action=parse status=empty", call_name
             )
         except TimeoutError as e:
             elapsed = time.monotonic() - started_at
             logger.error(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot action=request_timeout elapsed=%.2fs "
+                "api=%s action=request_timeout elapsed=%.2fs "
                 "error=%s fallback=none",
-                elapsed,
+                call_name, elapsed,
                 e,
             )
         except Exception as e:
             logger.error(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot action=failed error=%s",
-                e,
+                "api=%s action=failed error=%s",
+                call_name, e,
             )
 
         return None
@@ -2230,6 +2242,8 @@ class AkshareFetcher(BaseFetcher):
             logger.warning(f"[Akshare] 东财接口获取行业板块排行失败: {e}，尝试新浪接口")
 
         # 东财失败后，尝试新浪接口
+        call_name = "ak.stock_zh_a_spot_sina"
+        started_at = time.monotonic()
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()

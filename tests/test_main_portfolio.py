@@ -134,6 +134,25 @@ class MainPortfolioTest(unittest.TestCase):
         pipeline.run.assert_called_once()
         run_auto_backtest.assert_called_once_with(config)
 
+    def test_strict_analysis_fails_when_only_market_report_exists(self):
+        args = SimpleNamespace(portfolio=None, single_notify=False, no_context_snapshot=True,
+            no_market_review=False, workers=1, dry_run=False, no_notify=True,
+            schedule=False, require_all_stocks=True)
+        config = SimpleNamespace(refresh_stock_list=MagicMock(), single_stock_notify=False,
+            merge_email_notification=False, market_review_enabled=True, market_review_region="cn",
+            daily_market_context_enabled=False, analysis_delay=0, backtest_enabled=False)
+        pipeline = MagicMock()
+        pipeline.run.return_value = []
+        with patch.object(main, "_refresh_stock_index_cache_for_analysis"), patch.object(
+            main, "_compute_trading_day_filter", return_value=(["600519"], "cn", False)
+        ), patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline), patch(
+            "src.core.market_review.run_market_review", return_value="market report"
+        ), patch("src.feishu_doc.FeishuDocManager") as feishu, patch.object(main, "_run_auto_backtest"):
+            feishu.return_value.is_configured.return_value = False
+            result = main.run_full_analysis(config, args, ["600519"])
+        self.assertFalse(result)
+        self.assertEqual(main._LAST_ANALYSIS_FAILURE_REASON, "incomplete_stock_report")
+
     def test_run_full_analysis_returns_false_when_stock_list_is_empty_without_market_review(self):
         args = SimpleNamespace(
             portfolio=None,

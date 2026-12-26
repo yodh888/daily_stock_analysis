@@ -3802,19 +3802,36 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         response_validator(_stream_text)
                     return _stream_text, model, _stream_usage
 
-                response = call_litellm_with_param_recovery(
-                    lambda kwargs: self._dispatch_litellm_completion(
-                        model,
-                        kwargs,
-                        config=config,
-                        use_channel_router=use_channel_router,
-                        router_model_names=router_model_names,
-                    ),
-                    model=model,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
-                    logger=logger,
-                )
+                # Empty final content is not a valid answer (reasoning alone is
+                # insufficient). Retry once before trying configured fallback models.
+                for empty_attempt in range(2):
+                    response = call_litellm_with_param_recovery(
+                        lambda kwargs: self._dispatch_litellm_completion(
+                            model,
+                            kwargs,
+                            config=config,
+                            use_channel_router=use_channel_router,
+                            router_model_names=router_model_names,
+                        ),
+                        model=model,
+                        call_kwargs=call_kwargs,
+                        model_list=recovery_model_list,
+                        logger=logger,
+                    )
+
+                    content = self._extract_completion_text(response)
+                    if content:
+                        break
+                    choices = self._get_response_field(response, "choices") or []
+                    choice = choices[0] if choices else None
+                    finish = self._get_response_field(choice, "finish_reason")
+                    finish = finish if finish in ("stop", "length", "tool_calls", "content_filter", "error") else "unknown"
+                    message = self._get_response_field(choice, "message")
+                    has_reasoning = bool(self._get_response_field(message, "reasoning_content"))
+                    logger.warning(
+                        "[LiteLLM] %s empty final response attempt=%d/2 finish_reason=%s reasoning_present=%s",
+                        model, empty_attempt + 1, finish, has_reasoning,
+                    )
 
                 response_model, response_provider = self._resolve_response_model_provider(
                     response,
@@ -3827,7 +3844,6 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     last_model = actual_model
                 if response_provider:
                     last_provider = response_provider
-                content = self._extract_completion_text(response)
                 if content:
                     usage_messages = None if audit_context is not None else call_kwargs["messages"]
                     usage = self._normalize_usage(

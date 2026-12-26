@@ -21,6 +21,8 @@ import json
 import os
 import sys
 import traceback
+import sqlite3
+from datetime import date, datetime, timezone, timedelta
 
 DEFAULT_MAX_PICKS = 10
 # 少于这个数量就认为数据库不完整, 需要回填(全市场约 5200 只)
@@ -54,18 +56,16 @@ def _load_sequoia(sequoia_dir: str):
     ]
 
 
-def _is_trading_day() -> bool | None:
+def _is_trading_day(trade_date: str) -> bool | None:
     """返回 True/False/None(无法判断)。"""
     try:
         import baostock as bs
-        from datetime import date
 
         lg = bs.login()
         if lg.error_code != "0":
             return None
         try:
-            today = date.today().strftime("%Y-%m-%d")
-            rs = bs.query_trade_dates(start_date=today, end_date=today)
+            rs = bs.query_trade_dates(start_date=trade_date, end_date=trade_date)
             while rs.next():
                 return rs.get_row_data()[1] == "1"
             return None
@@ -131,8 +131,16 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="跳过交易日判断")
     args = parser.parse_args()
 
+    scheduled_date = os.environ.get("SEQUOIA_TARGET_DATE")
+    trade_date = (date.fromisoformat(scheduled_date) if scheduled_date else
+                  datetime.now(timezone(timedelta(hours=8))).date()).isoformat()
+    if os.environ.get("SEQUOIA_TARGET_TRADING") == "false" and scheduled_date:
+        print(f"[bridge] 计划交易日 {trade_date} 休市，跳过")
+        _write_outputs([], {}, {})
+        return
     if not args.force:
-        trading = _is_trading_day()
+        # A scheduled date is already checked by sequoia_schedule.py.
+        trading = True if scheduled_date else _is_trading_day(trade_date)
         if trading is False:
             print("[bridge] 今天不是 A 股交易日, 跳过本轮(不消耗 DSA 费用)", flush=True)
             _write_outputs([], {}, {})
@@ -154,9 +162,11 @@ def main() -> None:
         count = engine.sync_today_bulk()
         print(f"[bridge] 增量同步写入 {count} 条行情", flush=True)
 
-    from datetime import date
-
-    trade_date = date.today().strftime("%Y-%m-%d")
+    if scheduled_date:
+        with sqlite3.connect(engine.db_path) as conn:
+            latest = conn.execute("SELECT MAX(date) FROM stock_daily").fetchone()[0]
+        if latest != trade_date:
+            raise RuntimeError(f"行情数据库最新日期为 {latest}，计划日期为 {trade_date}，拒绝使用错误日期选股")
     results: dict[str, list[str]] = {}
     for strategy_cls in strategy_classes:
         name = strategy_cls.__name__
@@ -165,9 +175,23 @@ def main() -> None:
         except Exception as exc:  # 单个策略失败不应中断整体
             print(f"[bridge] {name} 执行失败: {exc}", flush=True)
             traceback.print_exc()
+            if scheduled_date:
+                raise RuntimeError(f"计划任务的策略 {name} 执行失败") from exc
             picked = []
         results[name] = picked
         print(f"[bridge] {name}: {len(picked)} 只", flush=True)
+    picks, resonance = _rank(results, max(1, args.max_picks))
+    if scheduled_date and picks:
+        with sqlite3.connect(engine.db_path) as conn:
+            placeholders = ",".join("?" for _ in picks)
+            latest_dates = dict(conn.execute(
+                f"SELECT symbol, MAX(date) FROM stock_daily WHERE symbol IN ({placeholders}) GROUP BY symbol",
+                picks,
+            ))
+        stale = [code for code in picks if latest_dates.get(code) != trade_date]
+        if stale:
+            raise RuntimeError(f"候选股缺少计划日期行情: {','.join(stale)}")
+    for name, picked in results.items():
         try:
             save_signals(
                 engine.db_path,
@@ -178,7 +202,6 @@ def main() -> None:
         except Exception as exc:  # 存档失败不影响主流程
             print(f"[bridge] {name} 信号存档失败: {exc}", flush=True)
 
-    picks, resonance = _rank(results, max(1, args.max_picks))
     _write_outputs(picks, results, resonance)
     print(json.dumps({"picks": picks, "count": len(picks), "resonance": {c: resonance[c] for c in picks}}, ensure_ascii=False))
 

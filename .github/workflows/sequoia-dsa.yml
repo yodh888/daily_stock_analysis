@@ -10,6 +10,11 @@ on:
     - cron: '30 11 * * 1-5'
   workflow_dispatch:
     inputs:
+      model_probe:
+        description: '只测试当前配置的模型，不选股、不推送'
+        required: false
+        type: boolean
+        default: false
       max_picks:
         description: '最多交给 DSA 分析的股票数量'
         required: false
@@ -61,6 +66,7 @@ jobs:
           path: dsa/_sequoia
 
       - name: 恢复 Sequoia-X 行情数据库
+        if: github.event.inputs.model_probe != 'true'
         uses: actions/cache/restore@v4
         with:
           path: dsa/_sequoia/data
@@ -69,6 +75,7 @@ jobs:
             sequoia-enhanced-db-
 
       - name: 播种行情数据库（首次，来自 Release 资源）
+        if: github.event.inputs.model_probe != 'true'
         working-directory: dsa
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -112,7 +119,16 @@ jobs:
         working-directory: dsa
         run: mkdir -p data logs reports
 
+      - name: 确定计划交易日
+        id: trade
+        if: github.event_name == 'schedule'
+        working-directory: dsa
+        env:
+          SEQUOIA_CRON: ${{ github.event.schedule }}
+        run: python scripts/sequoia_schedule.py --cron "$SEQUOIA_CRON"
+
       - name: Sequoia-X 选股
+        if: github.event.inputs.model_probe != 'true'
         id: screen
         working-directory: dsa
         env:
@@ -125,6 +141,8 @@ jobs:
           SEQUOIA_MAX_PICKS: ${{ github.event.inputs.max_picks || vars.SEQUOIA_MAX_PICKS || '10' }}
           SEQUOIA_FORCE: ${{ github.event.inputs.force_screen }}
           STOCK_OVERRIDE: ${{ github.event.inputs.stock_override }}
+          SEQUOIA_TARGET_DATE: ${{ steps.trade.outputs.trade_date }}
+          SEQUOIA_TARGET_TRADING: ${{ steps.trade.outputs.trading }}
         run: |
           if [ -n "$STOCK_OVERRIDE" ]; then
             echo "跳过选股，使用手动指定股票: $STOCK_OVERRIDE"
@@ -139,7 +157,7 @@ jobs:
           python scripts/sequoia_bridge.py --max-picks "$SEQUOIA_MAX_PICKS" $EXTRA
 
       - name: 保存 Sequoia-X 行情数据库
-        if: always()
+        if: always() && github.event.inputs.model_probe != 'true'
         uses: actions/cache/save@v4
         with:
           path: dsa/_sequoia/data
@@ -155,11 +173,14 @@ jobs:
       # DSA 分析。这里只列了常用配置，若你用别的模型/推送渠道，
       # 把官方 00-daily-analysis.yml 里对应的 env 行复制过来即可。
       - name: DSA 深度分析
-        if: steps.screen.outputs.count != '0' && steps.screen.outputs.count != '' && github.event.inputs.backfill_only != 'true'
+        if: github.event.inputs.model_probe == 'true' || (steps.screen.outputs.count != '0' && steps.screen.outputs.count != '' && github.event.inputs.backfill_only != 'true')
         working-directory: dsa
         env:
           STOCK_LIST: ${{ steps.screen.outputs.picks }}
+          MODEL_PROBE: ${{ github.event.inputs.model_probe }}
           FORCE_RUN: ${{ github.event.inputs.force_run }}
+          SEQUOIA_TARGET_DATE: ${{ steps.trade.outputs.trade_date }}
+          SEQUOIA_CRON: ${{ github.event.schedule }}
           GENERATION_BACKEND: ${{ vars.GENERATION_BACKEND || secrets.GENERATION_BACKEND }}
           GENERATION_FALLBACK_BACKEND: ${{ vars.GENERATION_FALLBACK_BACKEND || secrets.GENERATION_FALLBACK_BACKEND }}
           LITELLM_API_KEY: ${{ secrets.LITELLM_API_KEY }}
@@ -199,9 +220,27 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: |
+          if [ "$MODEL_PROBE" = "true" ]; then
+            python scripts/sequoia_model_probe.py
+            exit $?
+          fi
           EXTRA=""
-          if [ "$FORCE_RUN" = "true" ]; then EXTRA="--force-run"; fi
-          python main.py --stocks "${{ steps.screen.outputs.picks }}" $EXTRA
+          if [ -n "$SEQUOIA_TARGET_DATE" ]; then
+            # The selected stocks were checked against this session in the bridge.
+            # Recheck in case screening ran past the safe overnight window.
+            python scripts/sequoia_schedule.py --cron "$SEQUOIA_CRON" --verify "$SEQUOIA_TARGET_DATE"
+            if [ "$SEQUOIA_TARGET_DATE" != "$(TZ=Asia/Shanghai date +%F)" ]; then
+              EXTRA="--force-run"
+            fi
+          elif [ "$FORCE_RUN" = "true" ]; then
+            EXTRA="--force-run"
+          fi
+          python main.py --stocks "$STOCK_LIST" --require-all-stocks $EXTRA
+          # Also catch a disabled immediate-run setting or missing report artifact.
+          if [ -z "$(find reports -maxdepth 1 -type f -name 'report_*.md' -size +0c -print -quit)" ]; then
+            echo "::error::DSA did not produce a nonempty stock report"
+            exit 1
+          fi
 
       - name: 今日无候选股
         if: steps.screen.outputs.count == '0' && github.event.inputs.backfill_only != 'true'
@@ -218,6 +257,7 @@ jobs:
           name: sequoia-dsa-${{ github.run_number }}
           path: |
             dsa/sequoia_picks.txt
+            dsa/sequoia_run.json
             dsa/reports/
             dsa/logs/
           if-no-files-found: ignore

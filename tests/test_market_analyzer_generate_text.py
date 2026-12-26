@@ -500,6 +500,18 @@ class TestAnalyzerGenerateText:
             "template_fallback": True,
         }
 
+    def test_call_litellm_impl_retries_empty_final_response_once(self):
+        analyzer = self._make_analyzer()
+        empty = SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=None, reasoning_content="not final"),
+            finish_reason="length")], usage=None)
+        ok = SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="OK"), finish_reason="stop")], usage=None)
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=[empty, ok]) as dispatch:
+            text, _, _ = analyzer._call_litellm_impl("Reply OK", {"max_tokens": 128})
+        assert text == "OK"
+        assert dispatch.call_count == 2
+
     def test_call_litellm_impl_tracks_last_model_when_all_attempts_fail(self):
         from src.analyzer import _AllModelsFailedError
 

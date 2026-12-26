@@ -1,0 +1,69 @@
+from datetime import date, datetime, timezone
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from scripts import sequoia_bridge as bridge
+from scripts.sequoia_schedule import scheduled_date, check_session
+
+CRON = "30 11 * * 1-5"
+
+
+def test_delayed_friday_run_preserves_friday_session():
+    # Run #20 created 17:54 UTC, analysis began 18:07 UTC (Saturday in China).
+    now = datetime(2026, 12, 25, 18, 7, tzinfo=timezone.utc)
+    day = scheduled_date(now, CRON)
+    assert day == date(2026, 12, 25)
+    assert check_session(day, now)
+
+
+def test_overnight_run_after_utc_midnight():
+    now = datetime(2026, 12, 26, 0, 10, tzinfo=timezone.utc)
+    day = scheduled_date(now, CRON)
+    assert day == date(2026, 12, 25)
+    assert check_session(day, now)
+
+
+def test_excessively_delayed_run_fails_closed():
+    with pytest.raises(ValueError, match="overnight"):
+        scheduled_date(datetime(2026, 12, 26, 2, tzinfo=timezone.utc), CRON)
+
+
+def test_holiday_does_not_force_analysis():
+    now = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+    assert not check_session(scheduled_date(now, CRON), now)
+
+
+def test_missing_calendar_fails_closed(monkeypatch):
+    monkeypatch.setattr("src.core.trading_calendar.get_trading_dates", lambda *a: None)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        check_session(date(2026, 12, 25), datetime(2026, 12, 25, 18, tzinfo=timezone.utc))
+
+
+@pytest.mark.parametrize("latest, succeeds", [("2026-12-25", True), ("2026-12-24", False)])
+def test_bridge_validates_target_data_and_signal_date(tmp_path, monkeypatch, latest, succeeds):
+    db = tmp_path / "bars.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE stock_daily(symbol TEXT,date TEXT)")
+        conn.execute("INSERT INTO stock_daily VALUES (?,?)", ("000088", latest))
+    engine = SimpleNamespace(db_path=str(db), get_local_symbols=lambda: ["000088"], sync_today_bulk=lambda: 1)
+    save = MagicMock()
+    class Strategy:
+        def __init__(self, **kw): pass
+        def run(self): return ["000088"]
+    monkeypatch.setattr(bridge, "_load_sequoia", lambda _: (lambda: object(), lambda _: engine, save, [Strategy]))
+    monkeypatch.setattr(bridge, "MIN_SYMBOLS_FOR_BACKFILL", 1)
+    monkeypatch.setenv("SEQUOIA_TARGET_DATE", "2026-12-25")
+    monkeypatch.setenv("SEQUOIA_TARGET_TRADING", "true")
+    monkeypatch.setenv("PICKS_FILE", str(tmp_path / "picks.txt"))
+    monkeypatch.setattr("sys.argv", ["sequoia_bridge.py"])
+    if succeeds:
+        bridge.main()
+        assert (tmp_path / "picks.txt").read_text() == "000088"
+        assert save.call_args.args[1] == "2026-12-25"
+    else:
+        with pytest.raises(RuntimeError, match="最新日期"):
+            bridge.main()
+        save.assert_not_called()
+        assert not (tmp_path / "picks.txt").exists()

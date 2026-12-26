@@ -389,6 +389,12 @@ def parse_arguments() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        '--require-all-stocks',
+        action='store_true',
+        help='个股分析验收模式：有候选股但跳过或未全部成功时返回非零退出码'
+    )
+
+    parser.add_argument(
         '--force-run',
         action='store_true',
         help='跳过交易日检查，强制执行全量分析（Issue #373）'
@@ -875,6 +881,10 @@ def run_full_analysis(
             config, args, effective_codes
         )
         if should_skip:
+            if getattr(args, 'require_all_stocks', False) and effective_codes and not getattr(args, 'dry_run', False):
+                _LAST_ANALYSIS_FAILURE_REASON = "incomplete_stock_report"
+                logger.error("个股分析验收失败：预期 %d 只，因休市全部跳过", len(effective_codes))
+                return False
             if portfolio_is_empty:
                 logger.info(
                     "真实账户中无符合条件的 Futu 持仓，"
@@ -1130,6 +1140,12 @@ def run_full_analysis(
             and not skip_futu_stock_analysis
         )
         deferred_failure_result = None
+        if (getattr(args, "require_all_stocks", False) and not getattr(args, "dry_run", False)
+                and effective_codes and len(results) != len(effective_codes)):
+            _LAST_ANALYSIS_FAILURE_REASON = "incomplete_stock_report"
+            logger.error("个股分析验收失败：预期 %d 只，实际成功 %d 只",
+                         len(effective_codes), len(results))
+            deferred_failure_result = False
         if expected_stock_report and results and not getattr(
             pipeline, "_last_local_report_path", None
         ):
@@ -1914,6 +1930,7 @@ def main() -> int:
                         "no_report",
                         "empty_stock_list",
                         "report_save_failed",
+                        "incomplete_stock_report",
                     }:
                         return 1
         else:
