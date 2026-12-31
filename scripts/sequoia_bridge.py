@@ -154,13 +154,27 @@ def main() -> None:
     settings = get_settings()
     engine = data_engine_cls(settings)
 
-    local_symbols = engine.get_local_symbols()
-    if len(local_symbols) < MIN_SYMBOLS_FOR_BACKFILL:
-        print(f"[bridge] 本地仅有 {len(local_symbols)} 只股票(阈值 {MIN_SYMBOLS_FOR_BACKFILL}), 开始历史回填 ...", flush=True)
-        engine.backfill(engine.get_all_symbols())
-    elif not args.skip_sync:
-        count = engine.sync_today_bulk()
-        print(f"[bridge] 增量同步写入 {count} 条行情", flush=True)
+    eligible = None
+    if scheduled_date:
+        # Run from either the repository root or directly as a script.
+        try:
+            from scripts.sequoia_sync import synchronize
+        except ModuleNotFoundError:
+            from sequoia_sync import synchronize
+        active = synchronize(engine, trade_date, MIN_SYMBOLS_FOR_BACKFILL, skip_sync=args.skip_sync)
+        eligible = set(active)
+        # All seven price-based strategies enumerate get_local_symbols(). RPS
+        # also queries the database by these symbols. Exclude known suspensions
+        # and delisted securities without deleting their historical bars.
+        engine.get_local_symbols = lambda: list(active)
+    else:
+        local_symbols = engine.get_local_symbols()
+        if len(local_symbols) < MIN_SYMBOLS_FOR_BACKFILL:
+            print(f"[bridge] 本地仅有 {len(local_symbols)} 只股票(阈值 {MIN_SYMBOLS_FOR_BACKFILL}), 开始历史回填 ...", flush=True)
+            engine.backfill(engine.get_all_symbols())
+        elif not args.skip_sync:
+            count = engine.sync_today_bulk()
+            print(f"[bridge] 增量同步写入 {count} 条行情", flush=True)
 
     if scheduled_date:
         with sqlite3.connect(engine.db_path) as conn:
@@ -178,6 +192,11 @@ def main() -> None:
             if scheduled_date:
                 raise RuntimeError(f"计划任务的策略 {name} 执行失败") from exc
             picked = []
+        if eligible is not None:
+            excluded = [code for code in picked if code not in eligible]
+            if excluded:
+                print(f"[bridge] {name}: 排除非计划日正常交易股票 {len(excluded)} 只", flush=True)
+            picked = [code for code in picked if code in eligible]
         results[name] = picked
         print(f"[bridge] {name}: {len(picked)} 只", flush=True)
     picks, resonance = _rank(results, max(1, args.max_picks))

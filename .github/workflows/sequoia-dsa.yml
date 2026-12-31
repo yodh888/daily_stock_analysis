@@ -176,6 +176,7 @@ jobs:
         if: github.event.inputs.model_probe == 'true' || (steps.screen.outputs.count != '0' && steps.screen.outputs.count != '' && github.event.inputs.backfill_only != 'true')
         working-directory: dsa
         env:
+          PYTHONFAULTHANDLER: "1"
           STOCK_LIST: ${{ steps.screen.outputs.picks }}
           MODEL_PROBE: ${{ github.event.inputs.model_probe }}
           FORCE_RUN: ${{ github.event.inputs.force_run }}
@@ -235,7 +236,18 @@ jobs:
           elif [ "$FORCE_RUN" = "true" ]; then
             EXTRA="--force-run"
           fi
-          python main.py --stocks "$STOCK_LIST" --require-all-stocks $EXTRA
+          # Capture native crash diagnostics and relevant resolved versions.
+          python -VV
+          python - <<'PY'
+          from importlib.metadata import version, PackageNotFoundError
+          for name in ('akshare', 'mini-racer', 'numpy', 'pandas', 'curl-cffi', 'baostock'):
+              try:
+                  print(name, version(name))
+              except PackageNotFoundError:
+                  print(name, 'not installed')
+          PY
+          # Reduce concurrent native/network work without changing report acceptance.
+          python main.py --stocks "$STOCK_LIST" --workers 1 --require-all-stocks $EXTRA
           # Also catch a disabled immediate-run setting or missing report artifact.
           if [ -z "$(find reports -maxdepth 1 -type f -name 'report_*.md' -size +0c -print -quit)" ]; then
             echo "::error::DSA did not produce a nonempty stock report"

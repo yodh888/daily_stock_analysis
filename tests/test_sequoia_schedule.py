@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from scripts import sequoia_bridge as bridge
+from scripts import sequoia_sync as sync
 from scripts.sequoia_schedule import scheduled_date, check_session
 
 CRON = "30 11 * * 1-5"
@@ -45,9 +46,11 @@ def test_missing_calendar_fails_closed(monkeypatch):
 def test_bridge_validates_target_data_and_signal_date(tmp_path, monkeypatch, latest, succeeds):
     db = tmp_path / "bars.db"
     with sqlite3.connect(db) as conn:
-        conn.execute("CREATE TABLE stock_daily(symbol TEXT,date TEXT)")
-        conn.execute("INSERT INTO stock_daily VALUES (?,?)", ("000088", latest))
-    engine = SimpleNamespace(db_path=str(db), get_local_symbols=lambda: ["000088"], sync_today_bulk=lambda: 1)
+        conn.execute("CREATE TABLE stock_daily(symbol TEXT,date TEXT,open REAL,high REAL,low REAL,close REAL, volume REAL,turnover REAL, UNIQUE(symbol,date))")
+        conn.execute("INSERT INTO stock_daily VALUES (?,?,?,?,?,?,?,?)", ("000088", latest,10,11,9,10,100,1000))
+    engine = SimpleNamespace(db_path=str(db), start_date="2024-01-01", get_local_symbols=lambda: ["000088"])
+    monkeypatch.setattr(sync, "_request", lambda request, **kw: [["sz.000088","1","stock"]] if request["kind"] == "universe" else [])
+    monkeypatch.setattr(sync, "RETRY_PAUSE", 0)
     save = MagicMock()
     class Strategy:
         def __init__(self, **kw): pass
@@ -63,7 +66,7 @@ def test_bridge_validates_target_data_and_signal_date(tmp_path, monkeypatch, lat
         assert (tmp_path / "picks.txt").read_text() == "000088"
         assert save.call_args.args[1] == "2026-12-25"
     else:
-        with pytest.raises(RuntimeError, match="最新日期"):
+        with pytest.raises(RuntimeError, match="行情不完整"):
             bridge.main()
         save.assert_not_called()
         assert not (tmp_path / "picks.txt").exists()

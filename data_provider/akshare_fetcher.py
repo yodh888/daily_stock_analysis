@@ -65,6 +65,7 @@ SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
 _AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
+_AKSHARE_CHIP_CALL_TIMEOUT = 45.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -366,7 +367,8 @@ def _akshare_call_with_timeout(
         try:
             ok, value = parent_conn.recv()
         except EOFError as exc:
-            raise RuntimeError(f"{call_name} 调用进程未返回结果") from exc
+            process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
+            raise RuntimeError(f"{call_name} 调用进程未返回结果 (exit={process.exitcode})") from exc
     finally:
         parent_conn.close()
         process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
@@ -1863,7 +1865,10 @@ class AkshareFetcher(BaseFetcher):
             import time as _time
             api_start = _time.time()
             
-            df = ak.stock_cyq_em(symbol=stock_code)
+            df = _akshare_call_with_timeout(
+                ak.stock_cyq_em, symbol=stock_code,
+                timeout=_AKSHARE_CHIP_CALL_TIMEOUT, call_name="stock_cyq_em",
+            )
             
             api_elapsed = _time.time() - api_start
             
